@@ -2,10 +2,13 @@ import asyncio
 import os
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 import discord
 import yt_dlp
 from discord import app_commands
+
+import chat
 
 TOKEN = os.environ["DISCORD_TOKEN"]
 
@@ -32,6 +35,18 @@ FFMPEG_OPTS = {
     "options": "-vn",
 }
 
+MAX_QUEUE = 50          # songs per server
+MAX_PER_USER = 10       # queued songs per user
+MAX_SECONDS = 3 * 3600  # longer videos and live streams are rejected
+YT_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+NOT_WITH_BOT = "Join the bot's voice channel first."
+esc = discord.utils.escape_markdown      # stops titles from rendering as links/formatting
+extract_slots = asyncio.Semaphore(2)     # at most 2 yt-dlp lookups at once
+
+
+class UserError(Exception):
+    """Message is safe to show in the channel."""
+
 
 @dataclass
 class Track:
@@ -41,6 +56,7 @@ class Track:
     thumb: str | None
     desc: str | None
     color: discord.Color | None = None  # filled lazily by /nowplaying
+    requester: int = 0
 
 
 @dataclass
@@ -61,23 +77,58 @@ def get_state(guild_id: int) -> GuildState:
 
 class MusicBot(discord.Client):
     def __init__(self):
-        super().__init__(intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.message_content = True  # enable in the Developer Portal too
+        # Never ping anyone, whatever a title or message contains.
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
         await self.tree.sync()
 
+    async def on_message(self, message: discord.Message):
+        await chat.maybe_reply(self, message)
+
 
 client = MusicBot()
 tree = client.tree
+chat.register(tree)
+
+
+def clean_query(q: str) -> str | None:
+    """Return a safe yt-dlp input, or None for a link that isn't YouTube."""
+    q = q.strip()[:200]
+    if not q:
+        return None
+    if q.lower().startswith(("www.", "youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")):
+        q = "https://" + q
+    if "://" not in q:
+        return f"ytsearch1:{q}"  # plain text is always a YouTube search
+    try:
+        u = urlparse(q)
+    except ValueError:
+        return None
+    host = (u.hostname or "").removeprefix("www.")
+    return q if u.scheme in ("http", "https") and host in YT_HOSTS else None
+
+
+def in_my_channel(inter: discord.Interaction) -> bool:
+    """True if the user is in the same voice channel as the bot."""
+    vc = inter.guild.voice_client
+    user_voice = inter.user.voice
+    return bool(vc and user_voice and user_voice.channel and user_voice.channel.id == vc.channel.id)
 
 
 def extract(query: str) -> Track:
-    """Blocking: resolve a URL or search text into a Track."""
+    """Blocking: resolve a YouTube URL or search into a Track."""
     with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
         info = ydl.extract_info(query, download=False)
         if "entries" in info:
+            if not info["entries"]:
+                raise UserError("No results found.")
             info = info["entries"][0]
+    if info.get("is_live") or (info.get("duration") or 0) > MAX_SECONDS:
+        raise UserError("Live streams and videos over 3 hours aren't allowed.")
     return Track(
         info["title"],
         info["url"],
@@ -127,39 +178,62 @@ def play_next(guild: discord.Guild, vc: discord.VoiceClient):
     vc.play(source, after=lambda err: play_next(guild, vc))
 
 
-@tree.command(name="play", description="Play a YouTube URL or search YouTube")
+@tree.command(name="play", description="Play a YouTube link or search YouTube")
 async def play(inter: discord.Interaction, query: str):
-    if not inter.user.voice or not inter.user.voice.channel:
+    user_channel = inter.user.voice.channel if inter.user.voice else None
+    if not user_channel:
         return await inter.response.send_message("Join a voice channel first.", ephemeral=True)
-    await inter.response.defer()  # yt-dlp can exceed Discord's 3s reply limit
+    vc = inter.guild.voice_client
+    if vc and vc.channel.id != user_channel.id:
+        return await inter.response.send_message("I'm already in another voice channel.", ephemeral=True)
 
+    safe = clean_query(query)
+    if not safe:
+        return await inter.response.send_message("Only YouTube links or search text, please.", ephemeral=True)
+
+    s = get_state(inter.guild.id)
+    if len(s.queue) >= MAX_QUEUE:
+        return await inter.response.send_message("The queue is full.", ephemeral=True)
+    if sum(t.requester == inter.user.id for t in s.queue) >= MAX_PER_USER:
+        return await inter.response.send_message(
+            f"You already have {MAX_PER_USER} songs queued.", ephemeral=True
+        )
+
+    await inter.response.defer()  # yt-dlp can exceed Discord's 3s reply limit
     loop = asyncio.get_running_loop()
     try:
-        track = await loop.run_in_executor(None, extract, query)
+        async with extract_slots:
+            track = await loop.run_in_executor(None, extract, safe)
+    except UserError as e:
+        return await inter.followup.send(str(e))
     except Exception as e:
-        return await inter.followup.send(f"Couldn't get that: {str(e)[:300]}")
+        print(f"[play] {str(e)[:300]}", flush=True)  # details stay in the log
+        return await inter.followup.send("Couldn't play that. Try another link or search.")
 
-    vc = inter.guild.voice_client or await inter.user.voice.channel.connect()
-    get_state(inter.guild.id).queue.append(track)
+    track.requester = inter.user.id
+    vc = inter.guild.voice_client or await user_channel.connect()
+    s.queue.append(track)
     if vc.is_playing() or vc.is_paused():
-        await inter.followup.send(f"Queued: **{track.title}**")
+        await inter.followup.send(f"Queued: **{esc(track.title)}**")
     else:
         play_next(inter.guild, vc)
-        await inter.followup.send(f"Now playing: **{track.title}**")
+        await inter.followup.send(f"Now playing: **{esc(track.title)}**")
 
 
 @tree.command(name="skip", description="Skip the current song, or remove song N from the queue")
 @app_commands.describe(number="Queue position to remove (leave empty to skip the current song)")
 async def skip(inter: discord.Interaction, number: int = 0):
+    if not in_my_channel(inter):
+        return await inter.response.send_message(NOT_WITH_BOT, ephemeral=True)
     s = get_state(inter.guild.id)
     if number:
         if not 1 <= number <= len(s.queue):
             return await inter.response.send_message("No song at that position.", ephemeral=True)
         removed = s.queue.pop(number - 1)
-        return await inter.response.send_message(f"Removed: **{removed.title}**")
+        return await inter.response.send_message(f"Removed: **{esc(removed.title)}**")
 
     vc = inter.guild.voice_client
-    if vc and (vc.is_playing() or vc.is_paused()):
+    if vc.is_playing() or vc.is_paused():
         s.skipping = True  # makes play_next move on even in song-loop mode
         vc.stop()
         await inter.response.send_message("Skipped.")
@@ -170,6 +244,8 @@ async def skip(inter: discord.Interaction, number: int = 0):
 @tree.command(name="loop", description="Set loop mode")
 @app_commands.choices(mode=[app_commands.Choice(name=m, value=m) for m in ("off", "song", "queue")])
 async def loop_cmd(inter: discord.Interaction, mode: app_commands.Choice[str]):
+    if not in_my_channel(inter):
+        return await inter.response.send_message(NOT_WITH_BOT, ephemeral=True)
     get_state(inter.guild.id).loop = mode.value
     await inter.response.send_message(f"Loop: **{mode.value}**")
 
@@ -185,7 +261,7 @@ async def nowplaying(inter: discord.Interaction):
     embed = discord.Embed(
         title=track.title[:256],
         url=track.page,
-        description=(track.desc or "")[:1500],
+        description=esc((track.desc or "")[:1500]),
         color=track.color,
     )
     if track.thumb:
@@ -195,8 +271,10 @@ async def nowplaying(inter: discord.Interaction):
 
 @tree.command(name="pause", description="Pause playback")
 async def pause(inter: discord.Interaction):
+    if not in_my_channel(inter):
+        return await inter.response.send_message(NOT_WITH_BOT, ephemeral=True)
     vc = inter.guild.voice_client
-    if vc and vc.is_playing():
+    if vc.is_playing():
         vc.pause()
         await inter.response.send_message("Paused.")
     else:
@@ -205,8 +283,10 @@ async def pause(inter: discord.Interaction):
 
 @tree.command(name="resume", description="Resume playback")
 async def resume(inter: discord.Interaction):
+    if not in_my_channel(inter):
+        return await inter.response.send_message(NOT_WITH_BOT, ephemeral=True)
     vc = inter.guild.voice_client
-    if vc and vc.is_paused():
+    if vc.is_paused():
         vc.resume()
         await inter.response.send_message("Resumed.")
     else:
@@ -218,17 +298,17 @@ async def show_queue(inter: discord.Interaction):
     s = get_state(inter.guild.id)
     if not s.queue:
         return await inter.response.send_message("The queue is empty.")
-    lines = [f"{i}. {t.title}" for i, t in enumerate(s.queue[:10], 1)]
+    lines = [f"{i}. {esc(t.title)}" for i, t in enumerate(s.queue[:10], 1)]
     more = f"\n...and {len(s.queue) - 10} more" if len(s.queue) > 10 else ""
     await inter.response.send_message("\n".join(lines) + more)
 
 
 @tree.command(name="stop", description="Stop, clear the queue and leave")
 async def stop(inter: discord.Interaction):
+    if not in_my_channel(inter):
+        return await inter.response.send_message(NOT_WITH_BOT, ephemeral=True)
     states.pop(inter.guild.id, None)  # resets queue, current song and loop
-    vc = inter.guild.voice_client
-    if vc:
-        await vc.disconnect()
+    await inter.guild.voice_client.disconnect()
     await inter.response.send_message("Stopped.")
 
 
